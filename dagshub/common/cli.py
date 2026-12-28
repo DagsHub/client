@@ -331,10 +331,11 @@ def repo():
 @click.argument("repo_name")
 @click.option("-u", "--upload-data", help="Upload data from specified url to new repository")
 @click.option("-c", "--clone", is_flag=True, help="Clone repository locally")
+@click.option("--private", is_flag=True, help="Create a private repository (default: public)")
 @click.option("-v", "--verbose", default=0, count=True, help="Verbosity level")
 @click.option("-q", "--quiet", is_flag=True, help="Suppress print output")
 @click.pass_context
-def create(ctx, repo_name, upload_data, clone, verbose, quiet):
+def create(ctx, repo_name, upload_data, clone, private, verbose, quiet):
     """
     create a repo and optionally:
 
@@ -342,6 +343,8 @@ def create(ctx, repo_name, upload_data, clone, verbose, quiet):
       other formats copied as is.
 
     - clone the repo locally using `--clone` flag
+
+    - create a private repo using `--private` flag (public by default)
 
     example 1:  dagshub repo create mytutorial -u "http://example.com/data.csv" --clone
 
@@ -359,7 +362,7 @@ def create(ctx, repo_name, upload_data, clone, verbose, quiet):
         host = ctx.obj["host"]
 
         # create remote repo
-        repo = create_repo(repo_name, host=host)
+        repo = create_repo(repo_name, private=private, host=host)
         log_message(f"Created repo: {host}/{repo.owner}/{repo.name}.git", logger)
 
         if upload_data:
