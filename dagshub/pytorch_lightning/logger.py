@@ -15,6 +15,7 @@ class DAGsHubLogger(LightningLoggerBase):
         hparams_path: str = "params.yml",
         should_log_hparams: bool = True,
         should_make_dirs: bool = True,
+        log_every_n_steps: int = 1,
         status_hyperparam_name: str = "status",
         name="default",
         version: Optional[Union[int, str]] = None,
@@ -41,6 +42,7 @@ class DAGsHubLogger(LightningLoggerBase):
             hparams_path=hparams_path,
             should_log_hparams=should_log_hparams,
             should_make_dirs=should_make_dirs,
+            log_every_n_steps=log_every_n_steps,
             eager_logging=False,
         )
         self._name = name or ""

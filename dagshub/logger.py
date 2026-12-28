@@ -27,6 +27,7 @@ class DAGsHubLogger:
         should_log_hparams: bool = True,
         should_make_dirs: bool = True,
         eager_logging: bool = True,
+        log_every_n_steps: int = 1,
     ):
         """
         :param metrics_path: Where to save the single metrics CSV file.
@@ -40,7 +41,13 @@ class DAGsHubLogger:
         :param eager_logging: If true, the logged metrics and hyperparams will be saved to file immediately.
             If false, the logger will wait until save() is called, and until then, will hold metrics and hyperparams
             in memory. Watch out not to run out of memory!
+        :param log_every_n_steps: Only record metrics whose step number is a multiple of this.
+            1 (the default) records every step. Useful for autologgers on large datasets,
+            where logging every training step makes the metrics file huge.
         """
+        if not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
+            raise ValueError("log_every_n_steps must be a positive integer")
+        self.log_every_n_steps = log_every_n_steps
         self.metrics_path = metrics_path
         self.should_log_metrics = should_log_metrics
         self.hparams_path = hparams_path
@@ -55,7 +62,7 @@ class DAGsHubLogger:
             self.save()
 
     def log_metrics(self, metrics: Dict[str, Any] = None, step_num: int = 1, **kwargs):
-        if self.should_log_metrics:
+        if self.should_log_metrics and step_num % self.log_every_n_steps == 0:
             copy_of_metrics = dict(metrics or {})
             copy_of_metrics.update(kwargs)
             self.unsaved_metrics.append((copy_of_metrics, self.epoch_milisec(), step_num))
@@ -136,6 +143,7 @@ def dagshub_logger(
     should_log_hparams: bool = True,
     should_make_dirs: bool = True,
     eager_logging: bool = True,
+    log_every_n_steps: int = 1,
 ) -> ContextManager[DAGsHubLogger]:
     """
     Example usage:
@@ -166,6 +174,7 @@ def dagshub_logger(
         should_log_hparams=should_log_hparams,
         should_make_dirs=should_make_dirs,
         eager_logging=eager_logging,
+        log_every_n_steps=log_every_n_steps,
     )
     try:
         yield logger

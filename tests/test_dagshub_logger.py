@@ -78,3 +78,26 @@ if __name__ == "__main__":
     test_forbidden_csv_chars_in_metric_names()
     test_context_manager_no_eager_logging()
     test_eager_logging()
+
+
+def test_log_every_n_steps():
+    def f(metrics_path, hparams_path):
+        with dagshub_logger(
+            metrics_path=metrics_path, hparams_path=hparams_path, log_every_n_steps=3
+        ) as logger:
+            for step in range(1, 10):
+                logger.log_metrics({"loss": step}, step_num=step)
+
+        lines = list(open(metrics_path))
+        assert lines[0] == "Name,Value,Timestamp,Step\n"
+        steps = [int(line.rsplit(",", 1)[1]) for line in lines[1:]]
+        assert steps == [3, 6, 9]
+
+    in_tmp_dir(f)
+
+
+def test_log_every_n_steps_rejects_non_positive():
+    import pytest
+
+    with pytest.raises(ValueError):
+        DAGsHubLogger(log_every_n_steps=0)
