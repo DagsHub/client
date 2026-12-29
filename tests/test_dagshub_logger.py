@@ -82,9 +82,7 @@ if __name__ == "__main__":
 
 def test_log_every_n_steps():
     def f(metrics_path, hparams_path):
-        with dagshub_logger(
-            metrics_path=metrics_path, hparams_path=hparams_path, log_every_n_steps=3
-        ) as logger:
+        with dagshub_logger(metrics_path=metrics_path, hparams_path=hparams_path, log_every_n_steps=3) as logger:
             for step in range(1, 10):
                 logger.log_metrics({"loss": step}, step_num=step)
 
@@ -96,8 +94,29 @@ def test_log_every_n_steps():
     in_tmp_dir(f)
 
 
-def test_log_every_n_steps_rejects_non_positive():
+def test_log_every_n_steps_keeps_default_and_epoch_records():
+    def f(metrics_path, hparams_path):
+        with dagshub_logger(metrics_path=metrics_path, hparams_path=hparams_path, log_every_n_steps=3) as logger:
+            # No step number: not a step metric, always recorded (at step 1).
+            logger.log_metrics({"unstepped": 1})
+            logger.log_metrics({"none_step": 1}, step_num=None)
+            # Explicit step that is not a multiple of 3: dropped.
+            logger.log_metrics({"stepped": 1}, step_num=1)
+            # Epoch-level record at a non-multiple step: always recorded.
+            logger.log_metrics({"val_loss": 0.5}, step_num=4, force=True)
+            logger.log_metrics({"loss": 0.25}, step_num=6)
+
+        lines = list(open(metrics_path))
+        assert lines[0] == "Name,Value,Timestamp,Step\n"
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("unstepped", 1), ("none_step", 1), ("val_loss", 4), ("loss", 6)]
+
+    in_tmp_dir(f)
+
+
+def test_log_every_n_steps_rejects_invalid_values():
     import pytest
 
-    with pytest.raises(ValueError):
-        DAGsHubLogger(log_every_n_steps=0)
+    for bad_value in (0, -1, -10, True, False, None, "3", 2.5):
+        with pytest.raises(ValueError):
+            DAGsHubLogger(log_every_n_steps=bad_value)

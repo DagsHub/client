@@ -88,7 +88,7 @@ class DAGsHubLogger(Callback):
             if n not in ["train_loss", "epoch", "time"]
         }
         metrics["epoch"] = self._dags_epoch
-        self.logger.log_metrics(metrics, step_num=self._dags_step_num)
+        self.logger.log_metrics(metrics, step_num=self._dags_step_num, force=True)
 
     def after_fit(self):
         self.run = True
@@ -104,7 +104,7 @@ class DAGsHubLogger(Callback):
             if n not in ["train_loss", "epoch", "time"]
         }
         metrics["epoch"] = self._dags_epoch
-        self.logger.log_metrics(metrics, step_num=self._dags_step_num)
+        self.logger.log_metrics(metrics, step_num=self._dags_step_num, force=True)
 
 
 @patch

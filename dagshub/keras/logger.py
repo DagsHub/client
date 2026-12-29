@@ -85,9 +85,12 @@ class DAGsHubLogger(Callback):
         self.on_epoch_end(None, logs)
 
     def on_epoch_end(self, epoch, logs={}):
-        # At the end of an epoch, logs has more metrics
+        # At the end of an epoch, logs has more metrics. on_train_batch_end
+        # also calls this with epoch=None for per-batch metrics, which stay
+        # subject to log_every_n_steps; a real epoch end is always recorded
+        # so validation metrics are not dropped.
         metrics = {"epoch": self._epoch, **logs}
-        self.logger.log_metrics(metrics, step_num=self._step)
+        self.logger.log_metrics(metrics, step_num=self._step, force=epoch is not None)
 
     def on_train_end(self, logs={}):
         self.logger.log_hyperparams(success=True)

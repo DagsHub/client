@@ -15,10 +15,11 @@ class DAGsHubLogger(LightningLoggerBase):
         hparams_path: str = "params.yml",
         should_log_hparams: bool = True,
         should_make_dirs: bool = True,
-        log_every_n_steps: int = 1,
         status_hyperparam_name: str = "status",
         name="default",
         version: Optional[Union[int, str]] = None,
+        *,
+        log_every_n_steps: int = 1,
     ):
         """
         :param metrics_path: Where to save the single metrics CSV file.

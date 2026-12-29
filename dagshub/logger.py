@@ -41,11 +41,13 @@ class DAGsHubLogger:
         :param eager_logging: If true, the logged metrics and hyperparams will be saved to file immediately.
             If false, the logger will wait until save() is called, and until then, will hold metrics and hyperparams
             in memory. Watch out not to run out of memory!
-        :param log_every_n_steps: Only record metrics whose step number is a multiple of this.
+        :param log_every_n_steps: Only record step metrics whose step number is a multiple of this.
             1 (the default) records every step. Useful for autologgers on large datasets,
-            where logging every training step makes the metrics file huge.
+            where logging every training step makes the metrics file huge. Records logged
+            without a step number, and epoch-level records logged with force=True, are
+            always recorded.
         """
-        if not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
+        if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
             raise ValueError("log_every_n_steps must be a positive integer")
         self.log_every_n_steps = log_every_n_steps
         self.metrics_path = metrics_path
@@ -61,8 +63,13 @@ class DAGsHubLogger:
         if eager_logging:
             self.save()
 
-    def log_metrics(self, metrics: Dict[str, Any] = None, step_num: int = 1, **kwargs):
-        if self.should_log_metrics and step_num % self.log_every_n_steps == 0:
+    def log_metrics(self, metrics: Dict[str, Any] = None, step_num: int = None, *, force: bool = False, **kwargs):
+        # No step number means this is not a step metric to thin out, and
+        # force=True marks epoch-level records from the autologgers. Both are
+        # always recorded; only explicit step numbers go through the filter.
+        if self.should_log_metrics and (force or step_num is None or step_num % self.log_every_n_steps == 0):
+            if step_num is None:
+                step_num = 1
             copy_of_metrics = dict(metrics or {})
             copy_of_metrics.update(kwargs)
             self.unsaved_metrics.append((copy_of_metrics, self.epoch_milisec(), step_num))
