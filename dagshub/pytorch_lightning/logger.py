@@ -34,16 +34,28 @@ class DAGsHubLogger(LightningLoggerBase):
             will be saved as an additional hyperparameter, with this name.
             This can be useful for filtering and searching later on.
             Set to None if you don't want this to happen.
+        :param log_every_n_steps: Only record metrics on Lightning's logging cadence for
+            this interval: steps where (step + 1) is a multiple of it, which is how
+            Lightning itself decides when to log. 1 (the default) records every call.
+            Keyword-only, after the existing parameters, so positional calls keep
+            their old meaning.
         """
+        if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
+            raise ValueError("log_every_n_steps must be a positive integer")
         super(DAGsHubLogger, self).__init__()
         self.status_hyperparam_name = status_hyperparam_name
+        self.log_every_n_steps = log_every_n_steps
+        # The interval is applied here, not in the core logger: Lightning
+        # forwards global_step after checking (global_step + 1) against the
+        # Trainer interval, so with an interval of 50 the periodic records
+        # arrive at steps 49, 99, ... and the core filter (step % N == 0)
+        # would drop every one of them.
         self.logger = LoggerImpl(
             metrics_path=metrics_path,
             should_log_metrics=should_log_metrics,
             hparams_path=hparams_path,
             should_log_hparams=should_log_hparams,
             should_make_dirs=should_make_dirs,
-            log_every_n_steps=log_every_n_steps,
             eager_logging=False,
         )
         self._name = name or ""
@@ -62,7 +74,10 @@ class DAGsHubLogger(LightningLoggerBase):
 
     @rank_zero_only
     def log_metrics(self, metrics: dict, step: int):
-        self.logger.log_metrics(metrics, step)
+        # Match Lightning's cadence, (step + 1) % interval == 0, and store
+        # the step unchanged. A missing step is not a step metric to thin.
+        if step is None or (step + 1) % self.log_every_n_steps == 0:
+            self.logger.log_metrics(metrics, step)
 
     @rank_zero_only
     def log_hyperparams(self, params: Namespace):

@@ -103,13 +103,15 @@ def test_log_every_n_steps_keeps_default_and_epoch_records():
             # Explicit step that is not a multiple of 3: dropped.
             logger.log_metrics({"stepped": 1}, step_num=1)
             # Epoch-level record at a non-multiple step: always recorded.
-            logger.log_metrics({"val_loss": 0.5}, step_num=4, force=True)
+            logger.log_epoch_metrics({"val_loss": 0.5}, step_num=4)
             logger.log_metrics({"loss": 0.25}, step_num=6)
+            # A metric named "force" passed as a keyword stays a metric.
+            logger.log_metrics(force=0.7)
 
         lines = list(open(metrics_path))
         assert lines[0] == "Name,Value,Timestamp,Step\n"
         recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
-        assert recorded == [("unstepped", 1), ("none_step", 1), ("val_loss", 4), ("loss", 6)]
+        assert recorded == [("unstepped", 1), ("none_step", 1), ("val_loss", 4), ("loss", 6), ("force", 1)]
 
     in_tmp_dir(f)
 
@@ -120,3 +122,30 @@ def test_log_every_n_steps_rejects_invalid_values():
     for bad_value in (0, -1, -10, True, False, None, "3", 2.5):
         with pytest.raises(ValueError):
             DAGsHubLogger(log_every_n_steps=bad_value)
+
+
+def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
+    import pytest
+
+    pytest.importorskip("pytorch_lightning")
+    from dagshub.pytorch_lightning.logger import DAGsHubLogger as LightningLogger
+
+    def f(metrics_path, hparams_path):
+        # Positional arguments keep their old meaning; the interval is
+        # keyword-only after them.
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        assert logger.status_hyperparam_name == "status"
+        # Lightning forwards global_step after checking (global_step + 1)
+        # against the Trainer interval, so an interval of 50 arrives as
+        # steps 49, 99, ... Those must be kept, with the step unchanged,
+        # and the steps in between dropped.
+        for step in (0, 48, 49, 50, 98, 99, 100):
+            logger.log_metrics({"loss": step}, step)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        steps = [int(line.rsplit(",", 1)[1]) for line in lines[1:]]
+        assert steps == [49, 99]
+
+    in_tmp_dir(f)

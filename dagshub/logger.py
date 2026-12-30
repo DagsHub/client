@@ -44,8 +44,8 @@ class DAGsHubLogger:
         :param log_every_n_steps: Only record step metrics whose step number is a multiple of this.
             1 (the default) records every step. Useful for autologgers on large datasets,
             where logging every training step makes the metrics file huge. Records logged
-            without a step number, and epoch-level records logged with force=True, are
-            always recorded.
+            without a step number, and epoch-level records logged via log_epoch_metrics,
+            are always recorded.
         """
         if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
             raise ValueError("log_every_n_steps must be a positive integer")
@@ -63,10 +63,21 @@ class DAGsHubLogger:
         if eager_logging:
             self.save()
 
-    def log_metrics(self, metrics: Dict[str, Any] = None, step_num: int = None, *, force: bool = False, **kwargs):
+    def log_metrics(self, metrics: Dict[str, Any] = None, step_num: int = None, **kwargs):
+        self._record_metrics(metrics, step_num, force=False, kwargs=kwargs)
+
+    def log_epoch_metrics(self, metrics: Dict[str, Any] = None, step_num: int = None, **kwargs):
+        # Epoch-level records from the autologgers (validation metrics and the
+        # like) bypass log_every_n_steps so they are not dropped just because
+        # the batch counter is not a multiple of it. This is a separate entry
+        # point, rather than a flag on log_metrics, so that a metric passed as
+        # a keyword (for example log_metrics(force=0.7)) stays a metric.
+        self._record_metrics(metrics, step_num, force=True, kwargs=kwargs)
+
+    def _record_metrics(self, metrics, step_num, force, kwargs):
         # No step number means this is not a step metric to thin out, and
-        # force=True marks epoch-level records from the autologgers. Both are
-        # always recorded; only explicit step numbers go through the filter.
+        # epoch-level records are always kept. Only explicit step numbers
+        # logged through log_metrics go through the filter.
         if self.should_log_metrics and (force or step_num is None or step_num % self.log_every_n_steps == 0):
             if step_num is None:
                 step_num = 1

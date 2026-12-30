@@ -90,7 +90,10 @@ class DAGsHubLogger(Callback):
         # subject to log_every_n_steps; a real epoch end is always recorded
         # so validation metrics are not dropped.
         metrics = {"epoch": self._epoch, **logs}
-        self.logger.log_metrics(metrics, step_num=self._step, force=epoch is not None)
+        if epoch is None:
+            self.logger.log_metrics(metrics, step_num=self._step)
+        else:
+            self.logger.log_epoch_metrics(metrics, step_num=self._step)
 
     def on_train_end(self, logs={}):
         self.logger.log_hyperparams(success=True)
