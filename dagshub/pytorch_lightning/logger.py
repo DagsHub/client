@@ -1,5 +1,5 @@
 from argparse import Namespace
-from typing import Optional, Union
+from typing import Iterable, Optional, Union
 
 from pytorch_lightning.utilities.distributed import rank_zero_only
 from pytorch_lightning.loggers.base import LightningLoggerBase, rank_zero_experiment
@@ -12,6 +12,20 @@ def _is_epoch_metric_name(name) -> bool:
         return False
     lowered = name.lower()
     return lowered.endswith("_epoch") or lowered.startswith(("val_", "validation_", "test_"))
+
+
+def _metric_name_set(names, parameter_name) -> set:
+    if names is None:
+        return set()
+    if isinstance(names, str):
+        names = [names]
+    try:
+        result = set(names)
+    except TypeError:
+        raise ValueError(parameter_name + " must be a metric name or an iterable of metric names")
+    if not all(isinstance(name, str) and name for name in result):
+        raise ValueError(parameter_name + " must contain only non-empty metric names")
+    return result
 
 
 class DAGsHubLogger(LightningLoggerBase):
@@ -27,6 +41,8 @@ class DAGsHubLogger(LightningLoggerBase):
         version: Optional[Union[int, str]] = None,
         *,
         log_every_n_steps: int = 1,
+        epoch_metric_names: Optional[Union[str, Iterable[str]]] = None,
+        per_step_metric_names: Optional[Union[str, Iterable[str]]] = None,
     ):
         """
         :param metrics_path: Where to save the single metrics CSV file.
@@ -47,9 +63,27 @@ class DAGsHubLogger(LightningLoggerBase):
             are always recorded (see log_metrics). 1 (the default) records every
             call. Keyword-only, after the existing parameters, so positional calls
             keep their old meaning.
+        :param epoch_metric_names: Plain metric names that are epoch-level and
+            must always be recorded, for example "train_acc". A single name or
+            an iterable of names.
+        :param per_step_metric_names: Plain metric names that are per-step and
+            should be thinned to the interval cadence, for example "loss".
+            A single name or an iterable of names. Lightning's log_metrics
+            hook does not say which kind a plain name is, and arrival steps
+            alone cannot tell an epoch-only name from a sampled per-step
+            name, so undeclared plain names are preserved rather than
+            guessed at and possibly dropped. Declare per-step names here
+            to thin them.
         """
         if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
             raise ValueError("log_every_n_steps must be a positive integer")
+        epoch_metric_names = _metric_name_set(epoch_metric_names, "epoch_metric_names")
+        per_step_metric_names = _metric_name_set(per_step_metric_names, "per_step_metric_names")
+        overlap = epoch_metric_names & per_step_metric_names
+        if overlap:
+            raise ValueError(
+                "metric names cannot be both epoch-level and per-step: " + ", ".join(sorted(overlap))
+            )
         super(DAGsHubLogger, self).__init__()
         self.status_hyperparam_name = status_hyperparam_name
         self.log_every_n_steps = log_every_n_steps
@@ -68,11 +102,8 @@ class DAGsHubLogger(LightningLoggerBase):
         )
         self._name = name or ""
         self._version = version
-        self._per_step_metric_names = set()
-        self._candidate_metric_names = set()
-        self._epoch_metric_names = set()
-        self._metric_last_seen_step = {}
-        self._stream_established = False
+        self._per_step_metric_names = per_step_metric_names
+        self._epoch_metric_names = epoch_metric_names
 
     @property
     @rank_zero_experiment
@@ -92,94 +123,43 @@ class DAGsHubLogger(LightningLoggerBase):
         #
         # Lightning sends validation-end and epoch-end records through this
         # same hook with a concrete step, and the hook does not say which
-        # kind a record is. Thinning those would drop most validation and
-        # epoch metrics, so plain names are classified by arrival pattern,
-        # per metric name, not per record. Mixed records are split.
+        # kind a record is. Arrival steps alone cannot distinguish the
+        # cases: an epoch-only train_acc at steps 49, 99 and 129 with an
+        # interval of 50 looks exactly like a sampled per-step metric, and
+        # a per-step accuracy first appearing at step 149 after loss at
+        # steps 49 and 99 looks exactly like a new epoch metric. Guessing
+        # from the pattern either drops epoch records or keeps sampled
+        # per-step records, so classification is explicit instead:
         #
         # - Names Lightning marks as epoch-level (the _epoch suffix and the
-        #   usual val_/validation_/test_ prefixes) are always kept, and so
-        #   are names already classified as epoch metrics.
-        # - Names already classified as per-step are kept only on cadence.
-        #   A repeated step does not exempt them: two split per-step calls
-        #   sharing a step are thinned like any other per-step record.
-        # - A plain name first seen on cadence is ambiguous, so it is kept
-        #   as a candidate and its next arrival decides. Arriving on
-        #   cadence again is a sampled per-step stream. Arriving off
-        #   cadence, or repeating the same step, is an epoch record: for
-        #   example train_acc first logged at step 49 and again at step
-        #   50, or at step 99 and again at step 129, with an interval of
-        #   50. Both records are kept and the name becomes an epoch
-        #   metric, including at consecutive steps after that.
-        # - A plain name first seen off cadence after a per-step stream
-        #   is established (a per-step name has arrived on cadence or
-        #   at a second step) is a new name
-        #   interrupting that stream, such as train_acc first arriving
-        #   at an epoch end at step 129 after periodic records at steps
-        #   49 and 99, or repeating the last training step. It is kept
-        #   and remembered as an epoch metric.
-        # - A plain name first seen off cadence before any stream is
-        #   established is treated as sampled per-step output, not as an
-        #   epoch metric. The Trainer may already be sampling, so with
-        #   an interval of 100, loss arriving at steps 49, 99, 149, ...
-        #   is thinned to steps 99, 199, ... instead of being kept every
-        #   time from its first arrival.
+        #   usual val_/validation_/test_ prefixes), and names declared in
+        #   epoch_metric_names, are always kept.
+        # - Names declared in per_step_metric_names are kept only on
+        #   cadence. A repeated step does not exempt them: two split
+        #   per-step calls sharing a step are thinned like any other
+        #   per-step record.
+        # - Undeclared plain names are ambiguous, so they are preserved.
+        #   That is the safe side: an extra record rather than a lost
+        #   epoch metric. Declare per-step names to thin them.
         #
-        # The hook cannot distinguish every case, so the limits are: an
-        # epoch record first arriving off cadence before any per-step
-        # stream has been seen is thinned as sampled per-step output; an
-        # epoch name first seen on cadence and again on cadence is
-        # classified per-step, so a later off-cadence record with that
-        # name is dropped; a per-step metric first appearing off cadence
-        # after the stream is established is kept as an epoch metric;
-        # and an epoch aggregate sharing its name with a known per-step
-        # metric is thinned off cadence. Name-marked epoch metrics are
-        # not affected by any of this.
+        # Mixed records are split per metric name.
         metrics = metrics or {}
 
         if step is None or self.log_every_n_steps == 1:
             kept = dict(metrics)
         else:
             on_cadence = (step + 1) % self.log_every_n_steps == 0
-            stream_established = self._stream_established
-            kept = {}
-            for name, value in metrics.items():
-                if _is_epoch_metric_name(name) or name in self._epoch_metric_names:
-                    kept[name] = value
-                elif name in self._per_step_metric_names:
-                    if on_cadence:
-                        kept[name] = value
-                elif name in self._candidate_metric_names:
-                    kept[name] = value
-                    self._candidate_metric_names.discard(name)
-                    if on_cadence and step != self._metric_last_seen_step.get(name):
-                        self._per_step_metric_names.add(name)
-                    else:
-                        self._epoch_metric_names.add(name)
-                elif on_cadence:
-                    kept[name] = value
-                    self._candidate_metric_names.add(name)
-                elif stream_established:
-                    kept[name] = value
-                    self._epoch_metric_names.add(name)
-                else:
-                    self._per_step_metric_names.add(name)
+            kept = {
+                name: value
+                for name, value in metrics.items()
+                if on_cadence
+                or _is_epoch_metric_name(name)
+                or name in self._epoch_metric_names
+                or name not in self._per_step_metric_names
+            }
 
         if kept:
             self.logger.log_metrics(kept, step)
-
-        # A missing step must not overwrite the step state: a record at
-        # step None between stepped records neither establishes the
-        # stream nor breaks the classification of later records.
-        if step is not None:
-            on_cadence = (step + 1) % self.log_every_n_steps == 0
-            for name in metrics:
-                if _is_epoch_metric_name(name):
-                    continue
-                if name in self._per_step_metric_names and (
-                    on_cadence or self._metric_last_seen_step.get(name) not in (None, step)
-                ):
-                    self._stream_established = True
-                self._metric_last_seen_step[name] = step
 
     @rank_zero_only
     def log_hyperparams(self, params: Namespace):
