@@ -271,3 +271,113 @@ def test_pytorch_lightning_consecutive_epoch_records_are_kept():
         ]
 
     in_tmp_dir(f)
+
+
+def test_pytorch_lightning_epoch_record_first_seen_on_cadence():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        # A plain epoch-only metric first logged on cadence is not
+        # remembered as per-step: the next epoch record off cadence is
+        # kept too, instead of being dropped.
+        logger.log_metrics({"train_acc": 0.9}, 49)
+        logger.log_metrics({"train_acc": 0.91}, 50)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("train_acc", 49), ("train_acc", 50)]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_epoch_record_first_seen_on_cadence_then_gap():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        # Same case with a gap: first epoch record on cadence at step
+        # 99, next epoch record off cadence at step 129. Both are kept.
+        logger.log_metrics({"train_acc": 0.9}, 99)
+        logger.log_metrics({"train_acc": 0.91}, 129)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("train_acc", 99), ("train_acc", 129)]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_sampled_per_step_records_are_thinned():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=100)
+        # The Trainer already samples per-step records every 50 steps.
+        # With an interval of 100 they are thinned to the cadence
+        # steps, not kept every time from the first arrival at step 49.
+        for step in (49, 99, 149, 199, 249, 299):
+            logger.log_metrics({"loss": step}, step)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("loss", 99), ("loss", 199), ("loss", 299)]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_repeated_step_per_step_calls_are_thinned():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        # Two split per-step calls sharing a step do not exempt the
+        # second call from filtering.
+        for step in (0, 1, 2, 3):
+            logger.log_metrics({"lr": 0.01}, step)
+            logger.log_metrics({"loss": step}, step)
+        # On cadence both are kept, as per-step records.
+        logger.log_metrics({"lr": 0.01}, 49)
+        logger.log_metrics({"loss": 49}, 49)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("lr", 49), ("loss", 49)]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_missing_step_does_not_break_classification():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        logger.log_metrics({"loss": 49}, 49)
+        logger.log_metrics({"loss": 99}, 99)
+        logger.log_metrics({"train_acc": 0.9}, 129)
+        # A missing-step record between stepped records is kept and
+        # does not break the next stepped record.
+        logger.log_metrics({"train_acc": 0.91}, None)
+        logger.log_metrics({"train_acc": 0.92}, 131)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [
+            ("loss", 49),
+            ("loss", 99),
+            ("train_acc", 129),
+            ("train_acc", 1),
+            ("train_acc", 131),
+        ]
+
+    in_tmp_dir(f)

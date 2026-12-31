@@ -68,10 +68,11 @@ class DAGsHubLogger(LightningLoggerBase):
         )
         self._name = name or ""
         self._version = version
-        self._last_step = None
-        self._previous_metric_names = set()
-        self._metric_last_seen_step = {}
+        self._per_step_metric_names = set()
+        self._candidate_metric_names = set()
         self._epoch_metric_names = set()
+        self._metric_last_seen_step = {}
+        self._stream_established = False
 
     @property
     @rank_zero_experiment
@@ -92,73 +93,92 @@ class DAGsHubLogger(LightningLoggerBase):
         # Lightning sends validation-end and epoch-end records through this
         # same hook with a concrete step, and the hook does not say which
         # kind a record is. Thinning those would drop most validation and
-        # epoch metrics, so the filter is per metric name, not per record:
+        # epoch metrics, so plain names are classified by arrival pattern,
+        # per metric name, not per record. Mixed records are split.
         #
         # - Names Lightning marks as epoch-level (the _epoch suffix and the
-        #   usual val_/validation_/test_ prefixes) are always kept.
-        # - A record at the same step as the previous call is an epoch-end
-        #   record repeating the last training step, so it is kept whole.
-        # - A plain name that has not been seen before, such as train_acc
-        #   first arriving at an epoch end at step 129 after periodic
-        #   records at steps 49 and 99, is kept and remembered as an
-        #   epoch metric. The same applies to a known plain name that
-        #   reappears after a gap in the call stream instead of in the
-        #   previous call. Later records with that name are always kept,
-        #   including at the very next consecutive step (train_acc at
-        #   steps 129 and 130, two short epochs in a row): through this
-        #   hook that sequence cannot be told apart from a per-step
-        #   metric, so the name is never demoted back to per-step.
-        # - A known plain name that was never remembered as an epoch
-        #   metric is part of the per-step stream and is thinned off
-        #   cadence. Mixed records are split, so an epoch metric in the
-        #   same call as a per-step metric is kept while the per-step
-        #   metric is dropped.
+        #   usual val_/validation_/test_ prefixes) are always kept, and so
+        #   are names already classified as epoch metrics.
+        # - Names already classified as per-step are kept only on cadence.
+        #   A repeated step does not exempt them: two split per-step calls
+        #   sharing a step are thinned like any other per-step record.
+        # - A plain name first seen on cadence is ambiguous, so it is kept
+        #   as a candidate and its next arrival decides. Arriving on
+        #   cadence again is a sampled per-step stream. Arriving off
+        #   cadence, or repeating the same step, is an epoch record: for
+        #   example train_acc first logged at step 49 and again at step
+        #   50, or at step 99 and again at step 129, with an interval of
+        #   50. Both records are kept and the name becomes an epoch
+        #   metric, including at consecutive steps after that.
+        # - A plain name first seen off cadence after a per-step stream
+        #   is established (a per-step name has arrived on cadence or
+        #   at a second step) is a new name
+        #   interrupting that stream, such as train_acc first arriving
+        #   at an epoch end at step 129 after periodic records at steps
+        #   49 and 99, or repeating the last training step. It is kept
+        #   and remembered as an epoch metric.
+        # - A plain name first seen off cadence before any stream is
+        #   established is treated as sampled per-step output, not as an
+        #   epoch metric. The Trainer may already be sampling, so with
+        #   an interval of 100, loss arriving at steps 49, 99, 149, ...
+        #   is thinned to steps 99, 199, ... instead of being kept every
+        #   time from its first arrival.
         #
-        # The cost of never demoting is the safe side: a per-step metric
-        # that first appears off cadence after training has started, or
-        # reappears after a gap, is kept every time instead of thinned.
-        # That is an extra record rather than a lost epoch metric. The
-        # one case still not covered is an epoch aggregate sharing its
-        # name with a known per-step metric, since that name was never
-        # remembered as an epoch metric.
+        # The hook cannot distinguish every case, so the limits are: an
+        # epoch record first arriving off cadence before any per-step
+        # stream has been seen is thinned as sampled per-step output; an
+        # epoch name first seen on cadence and again on cadence is
+        # classified per-step, so a later off-cadence record with that
+        # name is dropped; a per-step metric first appearing off cadence
+        # after the stream is established is kept as an epoch metric;
+        # and an epoch aggregate sharing its name with a known per-step
+        # metric is thinned off cadence. Name-marked epoch metrics are
+        # not affected by any of this.
         metrics = metrics or {}
-        previous_step = self._last_step
-        previous_names = self._previous_metric_names
-        same_step = step is not None and step == previous_step
-        on_cadence = step is not None and (step + 1) % self.log_every_n_steps == 0
 
-        if step is None or same_step or on_cadence or self.log_every_n_steps == 1:
+        if step is None or self.log_every_n_steps == 1:
             kept = dict(metrics)
         else:
-            call_gap = previous_step is None or step - previous_step > 1
+            on_cadence = (step + 1) % self.log_every_n_steps == 0
+            stream_established = self._stream_established
             kept = {}
             for name, value in metrics.items():
-                if _is_epoch_metric_name(name):
+                if _is_epoch_metric_name(name) or name in self._epoch_metric_names:
                     kept[name] = value
-                elif name in self._epoch_metric_names:
+                elif name in self._per_step_metric_names:
+                    if on_cadence:
+                        kept[name] = value
+                elif name in self._candidate_metric_names:
                     kept[name] = value
-                elif name not in self._metric_last_seen_step and step > 0:
-                    # First sighting after training has started: an
-                    # epoch-only metric surfacing at an epoch end.
+                    self._candidate_metric_names.discard(name)
+                    if on_cadence and step != self._metric_last_seen_step.get(name):
+                        self._per_step_metric_names.add(name)
+                    else:
+                        self._epoch_metric_names.add(name)
+                elif on_cadence:
+                    kept[name] = value
+                    self._candidate_metric_names.add(name)
+                elif stream_established:
+                    kept[name] = value
                     self._epoch_metric_names.add(name)
-                    kept[name] = value
-                elif (
-                    call_gap
-                    and name not in previous_names
-                    and step - self._metric_last_seen_step.get(name, step) > 1
-                ):
-                    # Reappearing after a gap in the call stream, not as
-                    # part of the consecutive per-step stream.
-                    self._epoch_metric_names.add(name)
-                    kept[name] = value
+                else:
+                    self._per_step_metric_names.add(name)
 
         if kept:
             self.logger.log_metrics(kept, step)
 
-        self._last_step = step
-        self._previous_metric_names = set(metrics)
+        # A missing step must not overwrite the step state: a record at
+        # step None between stepped records neither establishes the
+        # stream nor breaks the classification of later records.
         if step is not None:
+            on_cadence = (step + 1) % self.log_every_n_steps == 0
             for name in metrics:
+                if _is_epoch_metric_name(name):
+                    continue
+                if name in self._per_step_metric_names and (
+                    on_cadence or self._metric_last_seen_step.get(name) not in (None, step)
+                ):
+                    self._stream_established = True
                 self._metric_last_seen_step[name] = step
 
     @rank_zero_only
