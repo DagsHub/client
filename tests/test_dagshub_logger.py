@@ -132,7 +132,12 @@ def _lightning_logger_class():
     import sys
     import types
 
-    if importlib.util.find_spec("pytorch_lightning") is None:
+    try:
+        has_pytorch_lightning = importlib.util.find_spec("pytorch_lightning") is not None
+    except (ImportError, ValueError):
+        # A stub inserted by an earlier call in this process has no spec.
+        has_pytorch_lightning = "pytorch_lightning" in sys.modules
+    if not has_pytorch_lightning:
         def identity_decorator(func):
             return func
 
@@ -188,6 +193,77 @@ def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
             ("val_loss", 129),
             ("train_loss_epoch", 130),
             ("train_acc", 131),
+        ]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_plain_epoch_record_at_unseen_step():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        # Periodic per-step records on Lightning's cadence.
+        logger.log_metrics({"loss": 49}, 49)
+        logger.log_metrics({"loss": 99}, 99)
+        # Plain-named epoch record at a step with no preceding call at
+        # that step. This is the case same-step handling alone dropped.
+        logger.log_metrics({"train_acc": 0.9}, 129)
+        # Training resumes at the next steps; the known per-step metric
+        # is thinned off cadence again.
+        logger.log_metrics({"loss": 130}, 130)
+        logger.log_metrics({"loss": 131}, 131)
+        logger.log_metrics({"loss": 149}, 149)
+        # The same plain epoch metric at the next epoch end, again with
+        # no preceding call at that step, is kept as well.
+        logger.log_metrics({"train_acc": 0.95}, 179)
+        logger.log_metrics({"loss": 180}, 180)
+        logger.log_metrics({"loss": 199}, 199)
+        # A mixed record keeps the epoch metric and drops the per-step
+        # metric in the same call.
+        logger.log_metrics({"loss": 229, "train_acc": 0.97}, 229)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [
+            ("loss", 49),
+            ("loss", 99),
+            ("train_acc", 129),
+            ("loss", 149),
+            ("train_acc", 179),
+            ("loss", 199),
+            ("train_acc", 229),
+        ]
+
+    in_tmp_dir(f)
+
+
+def test_pytorch_lightning_new_per_step_metric_is_thinned_after_first_sighting():
+    LightningLogger = _lightning_logger_class()
+
+    def f(metrics_path, hparams_path):
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
+        logger.log_metrics({"loss": 49}, 49)
+        logger.log_metrics({"loss": 99}, 99)
+        # A metric first seen off cadence is kept once, since it may be
+        # an epoch-only metric. When it then arrives at consecutive
+        # steps it is a per-step metric and is thinned like the rest.
+        logger.log_metrics({"lr": 0.1}, 130)
+        logger.log_metrics({"lr": 0.09}, 131)
+        logger.log_metrics({"lr": 0.08}, 132)
+        logger.log_metrics({"lr": 0.05}, 149)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [
+            ("loss", 49),
+            ("loss", 99),
+            ("lr", 130),
+            ("lr", 149),
         ]
 
     in_tmp_dir(f)

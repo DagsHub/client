@@ -7,16 +7,11 @@ from pytorch_lightning.loggers.base import LightningLoggerBase, rank_zero_experi
 from ..logger import DAGsHubLogger as LoggerImpl
 
 
-def _is_epoch_record(metrics) -> bool:
-    if not metrics:
+def _is_epoch_metric_name(name) -> bool:
+    if not isinstance(name, str):
         return False
-    for name in metrics:
-        if not isinstance(name, str):
-            continue
-        lowered = name.lower()
-        if lowered.endswith("_epoch") or lowered.startswith(("val_", "validation_", "test_")):
-            return True
-    return False
+    lowered = name.lower()
+    return lowered.endswith("_epoch") or lowered.startswith(("val_", "validation_", "test_"))
 
 
 class DAGsHubLogger(LightningLoggerBase):
@@ -74,6 +69,9 @@ class DAGsHubLogger(LightningLoggerBase):
         self._name = name or ""
         self._version = version
         self._last_step = None
+        self._previous_metric_names = set()
+        self._metric_last_seen_step = {}
+        self._epoch_metric_names = set()
 
     @property
     @rank_zero_experiment
@@ -94,24 +92,76 @@ class DAGsHubLogger(LightningLoggerBase):
         # Lightning sends validation-end and epoch-end records through this
         # same hook with a concrete step, and the hook does not say which
         # kind a record is. Thinning those would drop most validation and
-        # epoch metrics, so epoch-level records are always kept. They are
-        # recognized by name (Lightning's own on_epoch suffix _epoch and
-        # the usual val_/validation_/test_ prefixes) and by step: an
-        # epoch-end record repeats the last training step instead of
-        # advancing it, so a record at the same step as the previous call
-        # is not a new step to thin. Only plain per-step records at a new
-        # step go through the interval filter. An epoch record with a
-        # plain name at a step never seen before cannot be told apart
-        # from a per-step record and may still be thinned.
-        same_step = step is not None and step == self._last_step
+        # epoch metrics, so the filter is per metric name, not per record:
+        #
+        # - Names Lightning marks as epoch-level (the _epoch suffix and the
+        #   usual val_/validation_/test_ prefixes) are always kept.
+        # - A record at the same step as the previous call is an epoch-end
+        #   record repeating the last training step, so it is kept whole.
+        # - A plain name that has not been seen before, such as train_acc
+        #   first arriving at an epoch end at step 129 after periodic
+        #   records at steps 49 and 99, is kept and remembered as an
+        #   epoch metric. The same applies to a known plain name that
+        #   reappears after a gap in the call stream instead of in the
+        #   previous call. Later records with that name are kept too,
+        #   unless the name starts arriving in consecutive-step calls,
+        #   which shows it is a per-step metric after all; then it stops
+        #   being treated as an epoch metric and is thinned again.
+        # - A known plain name in the previous call, or returning at the
+        #   very next step after an epoch record, is part of the per-step
+        #   stream and is thinned off cadence. Mixed records are split,
+        #   so an epoch metric in the same call as a per-step metric is
+        #   kept while the per-step metric is dropped.
+        #
+        # The hook still cannot tell apart an epoch aggregate that shares
+        # its name with a per-step metric and arrives as the next
+        # consecutive step; that one may be thinned. A sparse per-step
+        # metric reappearing after a gap is kept, which is the safe side:
+        # an extra record rather than a lost epoch metric.
+        metrics = metrics or {}
+        previous_step = self._last_step
+        previous_names = self._previous_metric_names
+        same_step = step is not None and step == previous_step
+        on_cadence = step is not None and (step + 1) % self.log_every_n_steps == 0
+
+        if step is None or same_step or on_cadence or self.log_every_n_steps == 1:
+            kept = dict(metrics)
+        else:
+            call_gap = previous_step is None or step - previous_step > 1
+            kept = {}
+            for name, value in metrics.items():
+                if _is_epoch_metric_name(name):
+                    kept[name] = value
+                elif name in self._epoch_metric_names:
+                    if name in previous_names and step == previous_step + 1:
+                        # Arriving in consecutive-step calls means this is
+                        # a per-step metric, not an epoch metric.
+                        self._epoch_metric_names.discard(name)
+                    else:
+                        kept[name] = value
+                elif name not in self._metric_last_seen_step and step > 0:
+                    # First sighting after training has started: an
+                    # epoch-only metric surfacing at an epoch end.
+                    self._epoch_metric_names.add(name)
+                    kept[name] = value
+                elif (
+                    call_gap
+                    and name not in previous_names
+                    and step - self._metric_last_seen_step.get(name, step) > 1
+                ):
+                    # Reappearing after a gap in the call stream, not as
+                    # part of the consecutive per-step stream.
+                    self._epoch_metric_names.add(name)
+                    kept[name] = value
+
+        if kept:
+            self.logger.log_metrics(kept, step)
+
         self._last_step = step
-        if (
-            step is None
-            or same_step
-            or (step + 1) % self.log_every_n_steps == 0
-            or _is_epoch_record(metrics)
-        ):
-            self.logger.log_metrics(metrics, step)
+        self._previous_metric_names = set(metrics)
+        if step is not None:
+            for name in metrics:
+                self._metric_last_seen_step[name] = step
 
     @rank_zero_only
     def log_hyperparams(self, params: Namespace):
