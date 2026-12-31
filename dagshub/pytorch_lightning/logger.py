@@ -73,6 +73,7 @@ class DAGsHubLogger(LightningLoggerBase):
         )
         self._name = name or ""
         self._version = version
+        self._last_step = None
 
     @property
     @rank_zero_experiment
@@ -93,11 +94,23 @@ class DAGsHubLogger(LightningLoggerBase):
         # Lightning sends validation-end and epoch-end records through this
         # same hook with a concrete step, and the hook does not say which
         # kind a record is. Thinning those would drop most validation and
-        # epoch metrics, so records carrying epoch-level metric names are
-        # always kept: Lightning's own on_epoch suffix (_epoch) and the
-        # usual val_/validation_/test_ prefixes. Only plain per-step
-        # records go through the interval filter.
-        if step is None or (step + 1) % self.log_every_n_steps == 0 or _is_epoch_record(metrics):
+        # epoch metrics, so epoch-level records are always kept. They are
+        # recognized by name (Lightning's own on_epoch suffix _epoch and
+        # the usual val_/validation_/test_ prefixes) and by step: an
+        # epoch-end record repeats the last training step instead of
+        # advancing it, so a record at the same step as the previous call
+        # is not a new step to thin. Only plain per-step records at a new
+        # step go through the interval filter. An epoch record with a
+        # plain name at a step never seen before cannot be told apart
+        # from a per-step record and may still be thinned.
+        same_step = step is not None and step == self._last_step
+        self._last_step = step
+        if (
+            step is None
+            or same_step
+            or (step + 1) % self.log_every_n_steps == 0
+            or _is_epoch_record(metrics)
+        ):
             self.logger.log_metrics(metrics, step)
 
     @rank_zero_only

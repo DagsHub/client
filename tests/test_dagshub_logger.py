@@ -175,11 +175,19 @@ def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
         logger.log_metrics({"val_loss": 0.5}, 129)
         logger.log_metrics({"train_loss_epoch": 0.25}, 130)
         logger.log_metrics({"loss": 131}, 131)
+        # A plain-named epoch record repeats the last training step.
+        logger.log_metrics({"train_acc": 0.9}, 131)
         logger.save()
         logger.close()
 
         lines = list(open(metrics_path))
         recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
-        assert recorded == [("loss", 49), ("loss", 99), ("val_loss", 129), ("train_loss_epoch", 130)]
+        assert recorded == [
+            ("loss", 49),
+            ("loss", 99),
+            ("val_loss", 129),
+            ("train_loss_epoch", 130),
+            ("train_acc", 131),
+        ]
 
     in_tmp_dir(f)
