@@ -59,21 +59,25 @@ class DAGsHubLogger(LightningLoggerBase):
             Set to None if you don't want this to happen.
         :param log_every_n_steps: Only record per-step metrics on Lightning's logging
             cadence for this interval: steps where (step + 1) is a multiple of it,
-            which is how Lightning itself decides when to log. Epoch-level records
-            are always recorded (see log_metrics). 1 (the default) records every
-            call. Keyword-only, after the existing parameters, so positional calls
-            keep their old meaning.
+            which is how Lightning itself decides when to log. 1 (the default)
+            records every call. Keyword-only, after the existing parameters,
+            so positional calls keep their old meaning. The interval works on
+            its own: plain metric names are treated as per-step and thinned,
+            except names Lightning marks as epoch-level (the _epoch suffix
+            and the val_ / validation_ / test_ prefixes) and names declared
+            in epoch_metric_names, which are always recorded.
         :param epoch_metric_names: Plain metric names that are epoch-level and
             must always be recorded, for example "train_acc". A single name or
-            an iterable of names.
+            an iterable of names. Declare plain epoch names here: Lightning's
+            log_metrics hook does not say which kind a plain name is, and
+            arrival steps alone cannot tell an epoch-only name from a sampled
+            per-step name, so an undeclared plain name is thinned like a
+            per-step metric.
         :param per_step_metric_names: Plain metric names that are per-step and
             should be thinned to the interval cadence, for example "loss".
-            A single name or an iterable of names. Lightning's log_metrics
-            hook does not say which kind a plain name is, and arrival steps
-            alone cannot tell an epoch-only name from a sampled per-step
-            name, so undeclared plain names are preserved rather than
-            guessed at and possibly dropped. Declare per-step names here
-            to thin them.
+            A single name or an iterable of names. Undeclared plain names are
+            thinned by default as well; declaring them documents the intent
+            and is checked against epoch_metric_names.
         """
         if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
             raise ValueError("log_every_n_steps must be a positive integer")
@@ -127,20 +131,22 @@ class DAGsHubLogger(LightningLoggerBase):
         # cases: an epoch-only train_acc at steps 49, 99 and 129 with an
         # interval of 50 looks exactly like a sampled per-step metric, and
         # a per-step accuracy first appearing at step 149 after loss at
-        # steps 49 and 99 looks exactly like a new epoch metric. Guessing
-        # from the pattern either drops epoch records or keeps sampled
-        # per-step records, so classification is explicit instead:
+        # steps 49 and 99 looks exactly like a new epoch metric. So the
+        # interval has to work on its own, with explicit classification
+        # for the exception:
         #
         # - Names Lightning marks as epoch-level (the _epoch suffix and the
-        #   usual val_/validation_/test_ prefixes), and names declared in
-        #   epoch_metric_names, are always kept.
-        # - Names declared in per_step_metric_names are kept only on
-        #   cadence. A repeated step does not exempt them: two split
-        #   per-step calls sharing a step are thinned like any other
-        #   per-step record.
-        # - Undeclared plain names are ambiguous, so they are preserved.
-        #   That is the safe side: an extra record rather than a lost
-        #   epoch metric. Declare per-step names to thin them.
+        #   usual val_/validation_/test_ prefixes), and plain names
+        #   declared in epoch_metric_names, are always kept.
+        # - Every other plain name is treated as per-step and kept only on
+        #   cadence, declared in per_step_metric_names or not. That is
+        #   what log_every_n_steps is for: with an interval of 100 alone,
+        #   a sampled loss at steps 49, 99, 149, ... is thinned to 99,
+        #   199, ... A repeated step does not exempt a per-step record:
+        #   two split calls sharing a step are thinned like any other.
+        # - The tradeoff is stated plainly: a plain epoch-only name that
+        #   is not declared in epoch_metric_names is thinned off cadence,
+        #   because nothing in the hook identifies it as epoch-level.
         #
         # Mixed records are split per metric name.
         metrics = metrics or {}
@@ -155,7 +161,6 @@ class DAGsHubLogger(LightningLoggerBase):
                 if on_cadence
                 or _is_epoch_metric_name(name)
                 or name in self._epoch_metric_names
-                or name not in self._per_step_metric_names
             }
 
         if kept:

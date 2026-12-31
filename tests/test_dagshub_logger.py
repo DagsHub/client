@@ -166,7 +166,7 @@ def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
     def f(metrics_path, hparams_path):
         # Positional arguments keep their old meaning; the interval is
         # keyword-only after them.
-        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50, per_step_metric_names=["loss"])
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50, per_step_metric_names=["loss"], epoch_metric_names=["train_acc"])
         assert logger.status_hyperparam_name == "status"
         # Lightning forwards global_step after checking (global_step + 1)
         # against the Trainer interval, so an interval of 50 arrives as
@@ -181,6 +181,7 @@ def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
         logger.log_metrics({"train_loss_epoch": 0.25}, 130)
         logger.log_metrics({"loss": 131}, 131)
         # A plain-named epoch record repeats the last training step.
+        # It is declared in epoch_metric_names, so it is kept.
         logger.log_metrics({"train_acc": 0.9}, 131)
         logger.save()
         logger.close()
@@ -249,13 +250,12 @@ def test_pytorch_lightning_consecutive_epoch_records_are_kept():
     def f(metrics_path, hparams_path):
         logger = LightningLogger(
             metrics_path, True, hparams_path, True, True, "status",
-            log_every_n_steps=50, per_step_metric_names="loss",
+            log_every_n_steps=50, per_step_metric_names="loss", epoch_metric_names="train_acc",
         )
         logger.log_metrics({"loss": 49}, 49)
         logger.log_metrics({"loss": 99}, 99)
         # Plain-named epoch records at consecutive steps, two short
-        # epochs in a row. The name is undeclared, so it is preserved
-        # rather than guessed at from its arrival pattern.
+        # epochs in a row, declared as epoch-level so both are kept.
         logger.log_metrics({"train_acc": 0.9}, 129)
         logger.log_metrics({"train_acc": 0.91}, 130)
         # The known per-step metric is still thinned off cadence.
@@ -281,10 +281,9 @@ def test_pytorch_lightning_epoch_record_first_seen_on_cadence():
     LightningLogger = _lightning_logger_class()
 
     def f(metrics_path, hparams_path):
-        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
-        # A plain epoch-only metric first logged on cadence is not
-        # guessed to be per-step: the next epoch record off cadence is
-        # kept too, instead of being dropped.
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50, epoch_metric_names="train_acc")
+        # A plain epoch-only metric first logged on cadence, declared
+        # as epoch-level: the next epoch record off cadence is kept too.
         logger.log_metrics({"train_acc": 0.9}, 49)
         logger.log_metrics({"train_acc": 0.91}, 50)
         logger.save()
@@ -301,9 +300,9 @@ def test_pytorch_lightning_epoch_record_first_seen_on_cadence_then_gap():
     LightningLogger = _lightning_logger_class()
 
     def f(metrics_path, hparams_path):
-        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
-        # Same case with a gap: first epoch record on cadence at step
-        # 99, next epoch record off cadence at step 129. Both are kept.
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50, epoch_metric_names="train_acc")
+        # Same case with a gap: first declared epoch record on cadence
+        # at step 99, next at step 129 off cadence. Both are kept.
         logger.log_metrics({"train_acc": 0.9}, 99)
         logger.log_metrics({"train_acc": 0.91}, 129)
         logger.save()
@@ -368,7 +367,7 @@ def test_pytorch_lightning_missing_step_does_not_break_classification():
     def f(metrics_path, hparams_path):
         logger = LightningLogger(
             metrics_path, True, hparams_path, True, True, "status",
-            log_every_n_steps=50, per_step_metric_names="loss",
+            log_every_n_steps=50, per_step_metric_names="loss", epoch_metric_names="train_acc",
         )
         logger.log_metrics({"loss": 49}, 49)
         logger.log_metrics({"loss": 99}, 99)
@@ -393,14 +392,33 @@ def test_pytorch_lightning_missing_step_does_not_break_classification():
     in_tmp_dir(f)
 
 
-def test_pytorch_lightning_ambiguous_plain_names_are_preserved():
+def test_pytorch_lightning_undeclared_plain_names_are_thinned_by_default():
     LightningLogger = _lightning_logger_class()
 
     def f(metrics_path, hparams_path):
-        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
-        # An epoch-only plain name on cadence twice and then off cadence.
-        # Arrival steps alone look exactly like a sampled per-step
-        # metric, so the undeclared name is preserved, not dropped.
+        # The interval works on its own, with no metric names declared:
+        # a sampled plain per-step metric is thinned to cadence.
+        logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=100)
+        for step in (49, 99, 149, 199, 249, 299):
+            logger.log_metrics({"loss": step}, step)
+        logger.save()
+        logger.close()
+
+        lines = list(open(metrics_path))
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("loss", 99), ("loss", 199), ("loss", 299)]
+
+    in_tmp_dir(f)
+
+    def g(metrics_path, hparams_path):
+        # The same arrival pattern for a plain epoch-only name is kept
+        # when the name is declared in epoch_metric_names. Undeclared,
+        # it would be thinned like a per-step metric, because the hook
+        # does not identify it as epoch-level.
+        logger = LightningLogger(
+            metrics_path, True, hparams_path, True, True, "status",
+            log_every_n_steps=50, epoch_metric_names="train_acc",
+        )
         for step in (49, 99, 129):
             logger.log_metrics({"train_acc": step}, step)
         logger.save()
@@ -410,7 +428,7 @@ def test_pytorch_lightning_ambiguous_plain_names_are_preserved():
         recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
         assert recorded == [("train_acc", 49), ("train_acc", 99), ("train_acc", 129)]
 
-    in_tmp_dir(f)
+    in_tmp_dir(g)
 
 
 def test_pytorch_lightning_declared_per_step_metric_introduced_late_is_thinned():
