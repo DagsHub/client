@@ -41,6 +41,7 @@ class DAGsHubLogger(Callback):
         hparams_path: str = "params.yml",
         should_log_hparams: bool = True,
         should_make_dirs: bool = True,
+        log_every_n_steps: int = 1,
     ):
         """
         :param metrics_path (str): Where to save the single metrics CSV file.
@@ -59,6 +60,7 @@ class DAGsHubLogger(Callback):
             hparams_path=hparams_path,
             should_log_hparams=should_log_hparams,
             should_make_dirs=should_make_dirs,
+            log_every_n_steps=log_every_n_steps,
             eager_logging=True,
         )
 
@@ -83,9 +85,15 @@ class DAGsHubLogger(Callback):
         self.on_epoch_end(None, logs)
 
     def on_epoch_end(self, epoch, logs={}):
-        # At the end of an epoch, logs has more metrics
+        # At the end of an epoch, logs has more metrics. on_train_batch_end
+        # also calls this with epoch=None for per-batch metrics, which stay
+        # subject to log_every_n_steps; a real epoch end is always recorded
+        # so validation metrics are not dropped.
         metrics = {"epoch": self._epoch, **logs}
-        self.logger.log_metrics(metrics, step_num=self._step)
+        if epoch is None:
+            self.logger.log_metrics(metrics, step_num=self._step)
+        else:
+            self.logger.log_epoch_metrics(metrics, step_num=self._step)
 
     def on_train_end(self, logs={}):
         self.logger.log_hyperparams(success=True)
