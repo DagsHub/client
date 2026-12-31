@@ -103,21 +103,24 @@ class DAGsHubLogger(LightningLoggerBase):
         #   records at steps 49 and 99, is kept and remembered as an
         #   epoch metric. The same applies to a known plain name that
         #   reappears after a gap in the call stream instead of in the
-        #   previous call. Later records with that name are kept too,
-        #   unless the name starts arriving in consecutive-step calls,
-        #   which shows it is a per-step metric after all; then it stops
-        #   being treated as an epoch metric and is thinned again.
-        # - A known plain name in the previous call, or returning at the
-        #   very next step after an epoch record, is part of the per-step
-        #   stream and is thinned off cadence. Mixed records are split,
-        #   so an epoch metric in the same call as a per-step metric is
-        #   kept while the per-step metric is dropped.
+        #   previous call. Later records with that name are always kept,
+        #   including at the very next consecutive step (train_acc at
+        #   steps 129 and 130, two short epochs in a row): through this
+        #   hook that sequence cannot be told apart from a per-step
+        #   metric, so the name is never demoted back to per-step.
+        # - A known plain name that was never remembered as an epoch
+        #   metric is part of the per-step stream and is thinned off
+        #   cadence. Mixed records are split, so an epoch metric in the
+        #   same call as a per-step metric is kept while the per-step
+        #   metric is dropped.
         #
-        # The hook still cannot tell apart an epoch aggregate that shares
-        # its name with a per-step metric and arrives as the next
-        # consecutive step; that one may be thinned. A sparse per-step
-        # metric reappearing after a gap is kept, which is the safe side:
-        # an extra record rather than a lost epoch metric.
+        # The cost of never demoting is the safe side: a per-step metric
+        # that first appears off cadence after training has started, or
+        # reappears after a gap, is kept every time instead of thinned.
+        # That is an extra record rather than a lost epoch metric. The
+        # one case still not covered is an epoch aggregate sharing its
+        # name with a known per-step metric, since that name was never
+        # remembered as an epoch metric.
         metrics = metrics or {}
         previous_step = self._last_step
         previous_names = self._previous_metric_names
@@ -133,12 +136,7 @@ class DAGsHubLogger(LightningLoggerBase):
                 if _is_epoch_metric_name(name):
                     kept[name] = value
                 elif name in self._epoch_metric_names:
-                    if name in previous_names and step == previous_step + 1:
-                        # Arriving in consecutive-step calls means this is
-                        # a per-step metric, not an epoch metric.
-                        self._epoch_metric_names.discard(name)
-                    else:
-                        kept[name] = value
+                    kept[name] = value
                 elif name not in self._metric_last_seen_step and step > 0:
                     # First sighting after training has started: an
                     # epoch-only metric surfacing at an epoch end.

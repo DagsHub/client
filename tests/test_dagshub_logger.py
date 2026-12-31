@@ -240,20 +240,23 @@ def test_pytorch_lightning_plain_epoch_record_at_unseen_step():
     in_tmp_dir(f)
 
 
-def test_pytorch_lightning_new_per_step_metric_is_thinned_after_first_sighting():
+def test_pytorch_lightning_consecutive_epoch_records_are_kept():
     LightningLogger = _lightning_logger_class()
 
     def f(metrics_path, hparams_path):
         logger = LightningLogger(metrics_path, True, hparams_path, True, True, "status", log_every_n_steps=50)
         logger.log_metrics({"loss": 49}, 49)
         logger.log_metrics({"loss": 99}, 99)
-        # A metric first seen off cadence is kept once, since it may be
-        # an epoch-only metric. When it then arrives at consecutive
-        # steps it is a per-step metric and is thinned like the rest.
-        logger.log_metrics({"lr": 0.1}, 130)
-        logger.log_metrics({"lr": 0.09}, 131)
-        logger.log_metrics({"lr": 0.08}, 132)
-        logger.log_metrics({"lr": 0.05}, 149)
+        # Plain-named epoch records at consecutive steps, two short
+        # epochs in a row. The second one used to be dropped because
+        # arriving at consecutive steps demoted the name back to a
+        # per-step metric; through this hook that sequence cannot be
+        # told apart from one, so a remembered epoch name is kept.
+        logger.log_metrics({"train_acc": 0.9}, 129)
+        logger.log_metrics({"train_acc": 0.91}, 130)
+        # The known per-step metric is still thinned off cadence.
+        logger.log_metrics({"loss": 131}, 131)
+        logger.log_metrics({"loss": 149}, 149)
         logger.save()
         logger.close()
 
@@ -262,8 +265,9 @@ def test_pytorch_lightning_new_per_step_metric_is_thinned_after_first_sighting()
         assert recorded == [
             ("loss", 49),
             ("loss", 99),
-            ("lr", 130),
-            ("lr", 149),
+            ("train_acc", 129),
+            ("train_acc", 130),
+            ("loss", 149),
         ]
 
     in_tmp_dir(f)
