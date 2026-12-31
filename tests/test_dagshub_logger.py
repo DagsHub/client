@@ -124,11 +124,39 @@ def test_log_every_n_steps_rejects_invalid_values():
             DAGsHubLogger(log_every_n_steps=bad_value)
 
 
-def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
-    import pytest
+def _lightning_logger_class():
+    # pytorch_lightning is not a dev dependency, so stub the three names the
+    # adapter imports when it is absent. The adapter logic under test does
+    # not need the real framework.
+    import importlib.util
+    import sys
+    import types
 
-    pytest.importorskip("pytorch_lightning")
+    if importlib.util.find_spec("pytorch_lightning") is None:
+        def identity_decorator(func):
+            return func
+
+        distributed = types.ModuleType("pytorch_lightning.utilities.distributed")
+        distributed.rank_zero_only = identity_decorator
+        base = types.ModuleType("pytorch_lightning.loggers.base")
+        base.LightningLoggerBase = object
+        base.rank_zero_experiment = identity_decorator
+        for name, module in [
+            ("pytorch_lightning", types.ModuleType("pytorch_lightning")),
+            ("pytorch_lightning.utilities", types.ModuleType("pytorch_lightning.utilities")),
+            ("pytorch_lightning.utilities.distributed", distributed),
+            ("pytorch_lightning.loggers", types.ModuleType("pytorch_lightning.loggers")),
+            ("pytorch_lightning.loggers.base", base),
+        ]:
+            sys.modules.setdefault(name, module)
+
     from dagshub.pytorch_lightning.logger import DAGsHubLogger as LightningLogger
+
+    return LightningLogger
+
+
+def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
+    LightningLogger = _lightning_logger_class()
 
     def f(metrics_path, hparams_path):
         # Positional arguments keep their old meaning; the interval is
@@ -141,11 +169,17 @@ def test_pytorch_lightning_log_every_n_steps_matches_lightning_cadence():
         # and the steps in between dropped.
         for step in (0, 48, 49, 50, 98, 99, 100):
             logger.log_metrics({"loss": step}, step)
+        # Validation-end and epoch-end records arrive through the same hook
+        # with a concrete step. They must be kept even when the step is not
+        # on the interval cadence, or most epoch metrics would be lost.
+        logger.log_metrics({"val_loss": 0.5}, 129)
+        logger.log_metrics({"train_loss_epoch": 0.25}, 130)
+        logger.log_metrics({"loss": 131}, 131)
         logger.save()
         logger.close()
 
         lines = list(open(metrics_path))
-        steps = [int(line.rsplit(",", 1)[1]) for line in lines[1:]]
-        assert steps == [49, 99]
+        recorded = [(line.split(",")[0].strip('"'), int(line.rsplit(",", 1)[1])) for line in lines[1:]]
+        assert recorded == [("loss", 49), ("loss", 99), ("val_loss", 129), ("train_loss_epoch", 130)]
 
     in_tmp_dir(f)

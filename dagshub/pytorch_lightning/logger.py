@@ -7,6 +7,18 @@ from pytorch_lightning.loggers.base import LightningLoggerBase, rank_zero_experi
 from ..logger import DAGsHubLogger as LoggerImpl
 
 
+def _is_epoch_record(metrics) -> bool:
+    if not metrics:
+        return False
+    for name in metrics:
+        if not isinstance(name, str):
+            continue
+        lowered = name.lower()
+        if lowered.endswith("_epoch") or lowered.startswith(("val_", "validation_", "test_")):
+            return True
+    return False
+
+
 class DAGsHubLogger(LightningLoggerBase):
     def __init__(
         self,
@@ -34,11 +46,12 @@ class DAGsHubLogger(LightningLoggerBase):
             will be saved as an additional hyperparameter, with this name.
             This can be useful for filtering and searching later on.
             Set to None if you don't want this to happen.
-        :param log_every_n_steps: Only record metrics on Lightning's logging cadence for
-            this interval: steps where (step + 1) is a multiple of it, which is how
-            Lightning itself decides when to log. 1 (the default) records every call.
-            Keyword-only, after the existing parameters, so positional calls keep
-            their old meaning.
+        :param log_every_n_steps: Only record per-step metrics on Lightning's logging
+            cadence for this interval: steps where (step + 1) is a multiple of it,
+            which is how Lightning itself decides when to log. Epoch-level records
+            are always recorded (see log_metrics). 1 (the default) records every
+            call. Keyword-only, after the existing parameters, so positional calls
+            keep their old meaning.
         """
         if isinstance(log_every_n_steps, bool) or not isinstance(log_every_n_steps, int) or log_every_n_steps < 1:
             raise ValueError("log_every_n_steps must be a positive integer")
@@ -76,7 +89,15 @@ class DAGsHubLogger(LightningLoggerBase):
     def log_metrics(self, metrics: dict, step: int):
         # Match Lightning's cadence, (step + 1) % interval == 0, and store
         # the step unchanged. A missing step is not a step metric to thin.
-        if step is None or (step + 1) % self.log_every_n_steps == 0:
+        #
+        # Lightning sends validation-end and epoch-end records through this
+        # same hook with a concrete step, and the hook does not say which
+        # kind a record is. Thinning those would drop most validation and
+        # epoch metrics, so records carrying epoch-level metric names are
+        # always kept: Lightning's own on_epoch suffix (_epoch) and the
+        # usual val_/validation_/test_ prefixes. Only plain per-step
+        # records go through the interval filter.
+        if step is None or (step + 1) % self.log_every_n_steps == 0 or _is_epoch_record(metrics):
             self.logger.log_metrics(metrics, step)
 
     @rank_zero_only
